@@ -10,6 +10,7 @@ import BizError from '../error/biz-error';
 import emailUtils from '../utils/email-utils';
 import fileUtils from '../utils/file-utils';
 import { Resend } from 'resend';
+import brevoService from './brevo-service';
 import attService from './att-service';
 import { parseHTML } from 'linkedom';
 import userService from './user-service';
@@ -421,7 +422,7 @@ const emailService = {
 		ccEmail.forEach(address => takenAddress.add(address.toLowerCase()));
 		bccEmail = bccEmail.filter(address => !takenAddress.has(address.toLowerCase()));
 
-		const { resendTokens, r2Domain, send, domainList } = await settingService.query(c);
+		const { resendTokens, brevoTokens, r2Domain, send, domainList } = await settingService.query(c);
 
 		// 引用正文里的 /proxy?url= 还原成原始外链再发。
 		content = proxyService.restoreHtml(content);
@@ -499,10 +500,12 @@ const emailService = {
 
 		const domain = emailUtils.getDomain(accountRow.email);
 		const resendToken = resendTokens[domain];
+		// Brevo：优先取域名级 API Key，其次取环境变量兜底 Key
+		const brevoToken = (brevoTokens || {})[domain] || c.env.brevo_key || '';
 		const useCloudflareEmail = !!c.env.email;
 
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !allInternal) {
+		if (!useCloudflareEmail && !resendToken && !brevoToken && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -556,7 +559,7 @@ const emailService = {
 
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, allInternal, useCloudflareEmail, resendToken, brevoToken, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
@@ -567,14 +570,17 @@ const emailService = {
 			}
 		};
 
-		// 全部站内收件人走本地投递；存在站外收件人时优先 CF，其次 Resend。
+		// 全部站内收件人走本地投递；存在站外收件人时：CF > Resend > Brevo。
+		// 若希望 Brevo 优先于 Resend，把下面 sendResend 与 sendBrevo 两个分支对调即可。
 		let deliveries;
 		if (allInternal) {
 			deliveries = this.sendInternal(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
-		} else {
+		} else if (resendToken) {
 			deliveries = this.sendResend(c, context);
+		} else {
+			deliveries = this.sendBrevo(c, context);
 		}
 
 		const emailResults = [];
@@ -640,6 +646,78 @@ const emailService = {
 			});
 			yield { emails: [emailResult] };
 		}
+	},
+
+	// Brevo 没有 Resend 的 batch 接口，分开发送按收件人逐封提交，各自拿到独立 messageId。
+	async *sendBrevo(c, { separate, brevoToken, sendParams, saveParams }) {
+		const recipientGroups = separate
+			? sendParams.receiveEmail.map(address => [address])
+			: [sendParams.receiveEmail];
+
+		for (const receiveEmail of recipientGroups) {
+			let result;
+			try {
+				result = await this.sendByBrevo(brevoToken, { ...sendParams, receiveEmail });
+			} catch (error) {
+				if (!separate) throw error;
+				// 分开发送遇到渠道错误即停止，已成功的记录由入口汇总。
+				yield { error: { message: error.message } };
+				return;
+			}
+
+			// 复用 resendEmailId 列存 Brevo 的 messageId，webhook 靠它回写投递状态。
+			const emailResult = await this.saveSentEmail(c, {
+				...saveParams, receiveEmail, providerId: result.messageId
+			});
+			yield { emails: [emailResult] };
+		}
+	},
+
+	async sendByBrevo(brevoToken, params) {
+		const headers = {};
+
+		if (params.sendType === 'reply' && params.messageId) {
+			headers['In-Reply-To'] = params.messageId;
+			headers['References'] = params.messageId;
+		}
+
+		// 透传站内 messageId，便于在 Brevo 日志里反查这封信
+		if (params.messageId) {
+			headers['X-Mailin-custom'] = params.messageId;
+		}
+
+		return brevoService.sendTransactional(brevoToken, {
+			from: { name: params.name, email: params.accountEmail },
+			to: params.receiveEmail,
+			cc: params.ccEmail,
+			bcc: params.bccEmail,
+			subject: params.subject,
+			html: params.html,
+			text: params.text,
+			headers,
+			attachments: await this.toBrevoAttachments(params.attachments)
+		});
+	},
+
+	async toBrevoAttachments(attachments = []) {
+		const result = [];
+
+		for (const attachment of attachments) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (!content) {
+				continue;
+			}
+
+			const name = attachment.filename || attachment.name || 'attachment';
+			// Brevo 只接受白名单扩展名，超范围直接拒绝，避免整封发送失败
+			if (!brevoService.supportedAttachment(name)) {
+				throw new BizError(t('brevoAttachType'));
+			}
+
+			result.push({ name, content });
+		}
+
+		return result;
 	},
 
 	// Resend 分开发送一次最多提交 100 封独立邮件，普通发送仍调用单封接口。
