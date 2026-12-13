@@ -16,7 +16,8 @@ const settingService = {
 
 	async refresh(c) {
 		const settingRow = await orm(c).select().from(setting).get();
-		settingRow.resendTokens = JSON.parse(settingRow.resendTokens);
+		settingRow.resendTokens = JSON.parse(settingRow.resendTokens || '{}');
+		settingRow.brevoTokens = JSON.parse(settingRow.brevoTokens || '{}');
 		settingRow.r2Domain = '';
 		settingRow.version = constant.SETTING_VERSION;
 		await c.env.kv.put(KvConst.SETTING, JSON.stringify(settingRow));
@@ -73,6 +74,9 @@ const settingService = {
 
 		setting.emailPrefixFilter = setting.emailPrefixFilter.split(",").filter(Boolean);
 		setting.autoRefresh = Number(setting.autoRefresh) === 1 ? 1 : 2; // 1 关闭，2 开启
+		// 老数据兼容：KV 里的 setting 可能还没有这两个字段
+		setting.resendTokens ??= {};
+		setting.brevoTokens ??= {};
 
 		c.set?.('setting', setting);
 		return setting;
@@ -89,6 +93,10 @@ const settingService = {
 
 		Object.keys(settingRow.resendTokens).forEach(key => {
 			settingRow.resendTokens[key] = `${settingRow.resendTokens[key].slice(0, 12)}******`;
+		});
+
+		Object.keys(settingRow.brevoTokens || {}).forEach(key => {
+			settingRow.brevoTokens[key] = `${settingRow.brevoTokens[key].slice(0, 12)}******`;
 		});
 
 		settingRow.s3AccessKey = settingRow.s3AccessKey ? `${settingRow.s3AccessKey.slice(0, 12)}******` : null;
@@ -129,6 +137,11 @@ const settingService = {
 			if (!resendTokens[domain]) delete resendTokens[domain];
 		});
 
+		let brevoTokens = { ...(settingData.brevoTokens || {}), ...(params.brevoTokens || {}) };
+		Object.keys(brevoTokens).forEach(domain => {
+			if (!brevoTokens[domain]) delete brevoTokens[domain];
+		});
+
 		if (Array.isArray(params.emailPrefixFilter)) {
 			params.emailPrefixFilter = params.emailPrefixFilter + '';
 		}
@@ -142,6 +155,7 @@ const settingService = {
 		}
 
 		params.resendTokens = JSON.stringify(resendTokens);
+		params.brevoTokens = JSON.stringify(brevoTokens);
 
 		if (params.autoRefresh !== undefined) {
 			params.autoRefresh = Number(params.autoRefresh) === 1 ? 1 : 2;
